@@ -1,0 +1,133 @@
+#!/usr/bin/env python3
+"""agent-map: 動いているエージェントと PR を、herdr の画面で見える名前で突き合わせる（読み取り専用）。
+  agent-map                       エージェント一覧（番号・ワークスペース名・タブ名・ペインのタイトル・ブランチ・状態）と、自分の PR との対応
+  agent-map --pr OWNER/REPO#N     指定の PR のブランチと一致するエージェントを探す
+  agent-map --json                JSON で出す
+ブランチ名の一致で対応づける（エージェントの worktree のブランチ = PR のブランチ）。
+"""
+import argparse, json, os, re, shutil, subprocess, sys, urllib.request
+from pathlib import Path
+
+HOME = Path.home()
+SYSTEM_WORKSPACES = {"司令塔ランナー", "PRレビュー"}   # ランナーとレビュー用の作業場所。人間が見るエージェントではない
+SUMMARY = HOME / ".pr-reviews" / "state" / "summary.json"
+
+
+def herdr(*args):
+    exe = shutil.which("herdr") or str(HOME / ".local/bin/herdr")
+    r = subprocess.run([exe, *args], capture_output=True, text=True, timeout=30)
+    if r.returncode != 0:
+        raise RuntimeError((r.stderr or r.stdout or "herdr failed").strip()[:200])
+    return json.loads(r.stdout or "{}")["result"]
+
+
+def git(path, *args):
+    try:
+        r = subprocess.run(["git", "-C", path, *args], capture_output=True, text=True, timeout=10)
+        return r.stdout.strip() if r.returncode == 0 else ""
+    except Exception:
+        return ""
+
+
+def repo_slug(path):
+    m = re.search(r"github\.com[:/]([^/]+/[^/]+?)(?:\.git)?$", git(path, "remote", "get-url", "origin"))
+    return m.group(1) if m else ""
+
+
+def agents():
+    wss = {w["workspace_id"]: w for w in herdr("workspace", "list")["workspaces"]}
+    tabs = {}
+    out = []
+    for a in herdr("agent", "list")["agents"]:
+        w = wss.get(a.get("workspace_id"), {})
+        if w.get("label") in SYSTEM_WORKSPACES:
+            continue
+        if a["workspace_id"] not in tabs:
+            try:
+                tabs[a["workspace_id"]] = {t["tab_id"]: t.get("label", "") for t in herdr("tab", "list", "--workspace", a["workspace_id"]).get("tabs", [])}
+            except Exception:
+                tabs[a["workspace_id"]] = {}
+        cwd = a.get("foreground_cwd") or a.get("cwd") or ""
+        out.append({"pane_id": a["pane_id"], "workspace_number": w.get("number"), "workspace": w.get("label", ""),
+                    "tab": tabs[a["workspace_id"]].get(a.get("tab_id"), ""), "title": a.get("terminal_title_stripped", ""),
+                    "status": a.get("agent_status", ""), "cwd": cwd, "repo": repo_slug(cwd) if cwd else "",
+                    "branch": git(cwd, "rev-parse", "--abbrev-ref", "HEAD") if cwd else ""})
+    return sorted(out, key=lambda x: (x["workspace_number"] or 0, x["pane_id"]))
+
+
+def gh_token():
+    r = subprocess.run(["coder", "external-auth", "access-token", "github"], capture_output=True, text=True, timeout=60)
+    if r.returncode != 0 or not r.stdout.strip():
+        sys.exit("GitHub のトークンを取得できません（coder external-auth access-token github）")
+    return r.stdout.strip()
+
+
+def fetch_pr(target):
+    m = re.match(r"([^/]+)/([^#]+)#(\d+)$", target)
+    if not m:
+        sys.exit("形式: owner/repo#123")
+    q = "query($o:String!,$n:String!,$num:Int!){repository(owner:$o,name:$n){pullRequest(number:$num){title state headRefName author{login}}}}"
+    req = urllib.request.Request("https://api.github.com/graphql", data=json.dumps({"query": q, "variables": {"o": m[1], "n": m[2], "num": int(m[3])}}).encode(),
+                                 headers={"Authorization": "bearer " + gh_token(), "Content-Type": "application/json", "User-Agent": "agent-map"})
+    with urllib.request.urlopen(req, timeout=60) as r:
+        pr = (json.loads(r.read().decode()).get("data") or {}).get("repository", {}).get("pullRequest")
+    if not pr:
+        sys.exit(f"{target} が見つかりません")
+    return {"repo": f"{m[1]}/{m[2]}", "number": int(m[3]), "title": pr["title"], "branch": pr["headRefName"], "author": (pr.get("author") or {}).get("login", ""),
+            "state": pr["state"], "kind": "指定"}
+
+
+def summary_prs():
+    try:
+        s = json.loads(SUMMARY.read_text())
+    except Exception:
+        return []
+    out = []
+    for key, kind in (("my_prs", "自分の PR（指摘あり）"), ("approved", "自分の PR（承認済み）"), ("requests", "レビュー依頼")):
+        for e in s.get(key, []):
+            if e.get("head_ref"):
+                out.append({"repo": e["repo"], "number": e["number"], "title": e.get("title", ""), "branch": e["head_ref"], "author": e.get("author", ""), "kind": kind})
+    return out
+
+
+def where(a):
+    return f"herdr の {a['workspace_number']} 番目「{a['workspace']}」・タブ「{a['tab']}」・ペイン「{a['title'] or '（タイトルなし）'}」（{a['status']}）"
+
+
+def match(pr, ags):
+    return [a for a in ags if a["branch"] and a["branch"] == pr["branch"] and (not a["repo"] or a["repo"] == pr["repo"])]
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--pr")
+    ap.add_argument("--json", action="store_true")
+    a = ap.parse_args()
+    ags = agents()
+    if a.pr:
+        pr = fetch_pr(a.pr)
+        ms = match(pr, ags)
+        if a.json:
+            print(json.dumps({"pr": pr, "agents": ms}, ensure_ascii=False)); return
+        print(f"{pr['repo'].split('/')[-1]} #{pr['number']}「{pr['title']}」 作成者 {pr['author']} ブランチ {pr['branch']}（{pr['state']}）")
+        if ms:
+            for m in ms:
+                print(f"  → 一致するエージェント: {where(m)}")
+        else:
+            print("  → 一致するエージェントは見つかりません（閉じたか、別の環境で作られた可能性があります）")
+        return
+    prs = summary_prs()
+    if a.json:
+        print(json.dumps([{**g, "prs": [p for p in prs if match(p, [g])]} for g in ags], ensure_ascii=False)); return
+    print(f"エージェント {len(ags)} 件")
+    for i, g in enumerate(ags, 1):
+        print(f"{i}. {where(g)}")
+        ps = [p for p in prs if match(p, [g])]
+        line = f"   {g['repo'].split('/')[-1] or '-'}  ブランチ {g['branch'] or '-'}"
+        if ps:
+            line += "  → " + " / ".join(f"{p['kind']} #{p['number']}「{p['title']}」" for p in ps)
+        print(line)
+
+
+if __name__ == "__main__":
+    main()

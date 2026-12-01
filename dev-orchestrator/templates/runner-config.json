@@ -44,6 +44,14 @@
       ],
       "every_sec": 3600,
       "timeout_sec": 840
+    },
+    {
+      "name": "ensure-commander",
+      "cmd": [
+        "~/.dev-orchestrator/bin/commander"
+      ],
+      "every_sec": 900,
+      "timeout_sec": 60
     }
   ]
 }

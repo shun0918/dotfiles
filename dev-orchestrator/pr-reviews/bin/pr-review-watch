@@ -672,7 +672,7 @@ def base_entry(pr):
     return {"repo": pr["repository"]["nameWithOwner"], "number": pr["number"], "title": cut(pr["title"], 140), "url": pr["url"],
             "author": author_of(pr), "created_at": pr["createdAt"], "updated_at": pr["updatedAt"],
             "size": f'+{pr["additions"]}/-{pr["deletions"]}', "files": pr["changedFiles"], "draft": pr["isDraft"],
-            "base": pr["baseRefName"], "head_sha": pr["headRefOid"][:7], "ci": ci_state(pr)}
+            "base": pr["baseRefName"], "head_ref": pr["headRefName"], "head_sha": pr["headRefOid"][:7], "ci": ci_state(pr)}
 
 def blob_link(repo, sha, path, line):
     if not path or not sha:

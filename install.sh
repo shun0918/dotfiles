@@ -114,6 +114,8 @@ for d in bin lib prompts roles; do link "dev-orchestrator/orchestrator/$d" ".dev
 for d in bin prompts schemas; do link "dev-orchestrator/pr-reviews/$d" ".pr-reviews/$d"; done
 ln -sf "$HOME/.pr-reviews/bin/pr-review-watch" "$HOME/.local/bin/pr-review-watch"
 ln -sf "$HOME/.dev-orchestrator/bin/feature" "$HOME/.local/bin/feature"
+ln -sf "$HOME/.dev-orchestrator/bin/commander" "$HOME/.local/bin/commander"
+ln -sf "$HOME/.dev-orchestrator/bin/agent-map" "$HOME/.local/bin/agent-map"
 # 固有の値を誤ってコミットしないための検査を、コミット前に走らせる（既に別のフックがあれば触らない）
 if [ -d "$DOTFILES_DIR/.git/hooks" ] && [ ! -e "$DOTFILES_DIR/.git/hooks/pre-commit" ]; then
     ln -s "../../dev-orchestrator/scripts/check-private.sh" "$DOTFILES_DIR/.git/hooks/pre-commit"

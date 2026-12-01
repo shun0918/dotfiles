@@ -1,0 +1,73 @@
+#!/usr/bin/env python3
+"""commander: 司令塔（人間が話しかける窓口の Claude）を、herdr のワークスペース「司令塔」で起動する。
+  commander           「司令塔」ワークスペースが無ければ作って Claude を起動する。あれば何もしない（ランナーが定期的に呼ぶ）
+  commander --print   起動に使うコマンドを表示して終わる
+司令塔は、今日やること・司令塔ステータスを読み、feature に作業を渡す窓口。他のエージェントのペインには何も送らない。
+"""
+import json, shlex, shutil, subprocess, sys
+from pathlib import Path
+
+HOME = Path.home()
+BASE = HOME / ".dev-orchestrator"
+ROLE = Path(__file__).resolve().parent.parent / "roles" / "commander.md"
+WORKDIR = BASE / "commander"
+TMP = BASE / "tmp"
+LABEL = "司令塔"
+sys.path.insert(0, str(BASE / "lib"))
+import orch_local
+
+SLACK_READ = ["slack_search_public_and_private", "slack_search_public", "slack_read_thread", "slack_read_channel",
+              "slack_get_reactions", "slack_read_user_profile"]
+NOTION_READ = ["notion-search", "notion-fetch", "notion-query-data-sources", "notion-query-multiple-data-sources",
+               "notion-calendar-list-events", "notion-calendar-list-calendars"]
+ALLOWED = (["Read", "Grep", "Glob", "Bash(ls:*)", "Bash(git log:*)", "Bash(git diff:*)", "Bash(git status:*)", "Bash(git show:*)",
+            "Bash(feature list:*)", "Bash(feature show:*)", "Bash(feature start:*)", "Bash(pr-review-watch --brief)", "Bash(pr-review-watch --status)",
+            "Bash(agent-map:*)", "Bash(herdr agent list:*)", "Bash(herdr agent read:*)", "Bash(herdr agent focus:*)", "Bash(herdr workspace list:*)",
+            "Bash(herdr tab list:*)", "Bash(herdr pane list:*)", "Bash(herdr pane read:*)",
+            "mcp__claude_ai_Claude_Docs__read", "mcp__claude_ai_Claude_Docs__query", "mcp__claude_ai_Claude_Docs__guide"]
+           + [f"mcp__claude_ai_Slack__{t}" for t in SLACK_READ] + [f"mcp__claude_ai_Notion__{t}" for t in NOTION_READ])
+# AI は GitHub に書かず、push もしない。承認は人間だけ。他のエージェントのペインへ入力を送らない。
+DENIED = ["Bash(git push:*)", "Bash(gh pr create:*)", "Bash(gh pr comment:*)", "Bash(gh pr review:*)", "Bash(gh pr merge:*)",
+          "Bash(gh issue comment:*)", "Bash(gh api:*)", "Bash(*feature approve*)",
+          "Bash(herdr pane run:*)", "Bash(herdr pane send-text:*)", "Bash(herdr pane send-keys:*)", "Bash(herdr agent send-keys:*)",
+          "Bash(herdr agent prompt:*)", "Bash(herdr workspace close:*)", "Bash(herdr tab close:*)", "Bash(herdr pane close:*)"]
+
+
+def herdr(*args):
+    exe = shutil.which("herdr") or str(HOME / ".local/bin/herdr")
+    r = subprocess.run([exe, *args], capture_output=True, text=True, timeout=30)
+    if r.returncode != 0:
+        raise RuntimeError((r.stderr or r.stdout or "herdr failed").strip()[:300])
+    return json.loads(r.stdout or "{}").get("result", {})   # pane run などは result を返さないことがある
+
+
+def launch_body():
+    TMP.mkdir(parents=True, exist_ok=True)
+    WORKDIR.mkdir(parents=True, exist_ok=True)
+    role = TMP / "commander-role.md"
+    role.write_text(orch_local.fill(ROLE.read_text()))
+    first = ("司令塔として待機します。まず「今日やること」と「司令塔ステータス」を読み、いまの状況を3行以内で報告してください。"
+             "そのあとは、私からの指示を待ってください。")
+    q = shlex.quote
+    return (f"cd {q(str(WORKDIR))}\nexec claude {q(first)} \\\n"
+            f"  --append-system-prompt \"$(cat {q(str(role))})\" \\\n"
+            f"  --allowedTools {' '.join(q(x) for x in ALLOWED)} \\\n"
+            f"  --disallowedTools {' '.join(q(x) for x in DENIED)}\n")
+
+
+def main():
+    body = launch_body()
+    if "--print" in sys.argv:
+        print(body); return
+    if any(w.get("label") == LABEL for w in herdr("workspace", "list")["workspaces"]):
+        return   # もうある（人間が使っているかもしれないので、触らない）
+    ws = herdr("workspace", "create", "--label", LABEL, "--cwd", str(WORKDIR), "--no-focus")
+    pane = ws["root_pane"]["pane_id"]
+    script = TMP / "commander-launch.sh"
+    script.write_text(body)
+    herdr("pane", "run", pane, f"bash {shlex.quote(str(script))}")
+    print(f"herdr のワークスペース「{LABEL}」で司令塔を起動しました。最初の1回は、フォルダを信頼するかの確認が出たら承認してください。")
+
+
+if __name__ == "__main__":
+    main()
