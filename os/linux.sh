@@ -93,4 +93,12 @@ else
     echo "Skipped: gh-stack (gh not found)"
 fi
 
+# Install pstack with the environment's claude (claude skips it if already installed)
+if command -v claude > /dev/null; then
+    claude plugin marketplace add michael-denyer/pstack-claude
+    claude plugin install pstack@pstack-claude
+else
+    echo "Skipped: pstack (claude not found)"
+fi
+
 echo "Done! Restart your shell or run: source ~/.bashrc"
