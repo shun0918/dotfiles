@@ -34,6 +34,7 @@ DEFAULT_CONFIG = {
     "review_orgs": [], "max_parallel": 2, "model": "opus", "use_codex": True, "large_pr_lines": 3000,
     "skip_authors": ["dependabot", "renovate"], "skip_title_patterns": [], "ignore_comment_authors": ["github-actions"],
     "local_repo_dirs": [], "claude_timeout_sec": 2400, "codex_timeout_sec": 900, "max_attempts": 2,
+    "review_request_teams": None,   # None=チーム宛ても含め全部。リスト（例 [\"skp-rabbit\"]）なら、自分への直接の指名と、そのチーム宛てだけを対象にする。[] は直接の指名のみ
     "post_ai_reviews": False,   # 既定は GitHub に投稿しない。投稿するかどうかは人間が決める
 }
 AI_MARK = "pr-review-watch:ai"
@@ -120,6 +121,7 @@ PR_FIELDS = """
   author { login }
   commits(last: 1) { nodes { commit { committedDate statusCheckRollup { state } } } }
   latestReviews(first: 20) { nodes { author { login } state submittedAt body } }
+  reviewRequests(first: 30) { nodes { requestedReviewer { __typename ... on User { login } ... on Team { slug } } } }
 """
 SEARCH_Q = ("query($q1: String!, $q2: String!, $q3: String!) {"
             " req: search(query: $q1, type: ISSUE, first: 50) { nodes { ... on PullRequest { %s } } }"
@@ -173,6 +175,20 @@ def review_states(pr):
             continue  # AI レビューの投稿は「本人のレビュー」に数えない
         st[a] = (r["state"], r.get("submittedAt") or "")
     return st
+
+def requested_of_me(cfg, login, pr):
+    """このレビュー依頼を自分が受けるべきか。review_request_teams が設定されているときは、直接の指名か、指定チーム宛てだけ True"""
+    teams = cfg.get("review_request_teams")
+    if teams is None:
+        return True
+    allow = {t.lower() for t in teams}
+    for n in (pr.get("reviewRequests") or {}).get("nodes") or []:
+        r = n.get("requestedReviewer") or {}
+        if r.get("__typename") == "User" and (r.get("login") or "").lower() == login.lower():
+            return True
+        if r.get("__typename") == "Team" and (r.get("slug") or "").lower() in allow:
+            return True
+    return False
 
 def needs_my_review(my, last_commit):
     """自分のレビューがまだ要るか。承認済みなら要らない。コメントのみ・変更依頼のときは、そのあとに新しいコミットが入っていれば要る。"""
@@ -755,11 +771,13 @@ def cmd_watch(args):
             errors.append(f"見張りタブを用意できません: {cut(str(e), 120)}")
     token = gh_token()
     login, req, mine, rev = scan(token)
+    not_mine = [p for p in req if not requested_of_me(cfg, login, p)]
+    req = [p for p in req if requested_of_me(cfg, login, p)]   # チーム宛てのうち対象外のものはレビューしない
     orgs = {o.lower() for o in cfg["review_orgs"]}
     posted = rjson(BASE / "state" / "posted.json", {}) or {}
     do_post = cfg.get("post_ai_reviews", True) and not args.no_kick and not args.no_post
     # AI レビューを投稿すると GitHub 上の依頼が外れることがあるので、投稿済みで本人がまだレビューしていない PR も残す
-    seen = {rkey(p) for p in req}
+    seen = {rkey(p) for p in req} | {rkey(p) for p in not_mine}
     req = req + [p for p in rev if rkey(p) in posted and rkey(p) not in seen]
     to_launch, req_entries, mine_entries, approved = [], [], [], []
     for pr in sorted(req, key=lambda p: p["createdAt"]):
@@ -830,7 +848,8 @@ def cmd_watch(args):
                           "my_prs_with_comments": len(mine_entries),
                           "my_comments_valid": sum((e.get("counts") or {}).get("valid", 0) + (e.get("counts") or {}).get("partial", 0) for e in mine_entries),
                           "approved": len(approved), "running": len(running_jobs())},
-               "requests": req_entries, "my_prs": mine_entries, "approved": approved, "errors": errors}
+               "requests": req_entries, "my_prs": mine_entries, "approved": approved, "errors": errors,
+               "not_my_team_requests": [f'{p["repository"]["nameWithOwner"]}#{p["number"]}' for p in not_mine]}
     fp_src = json.dumps({k: summary[k] for k in ("requests", "my_prs", "approved", "errors")}, ensure_ascii=False, sort_keys=True)
     fp_src = re.sub(r'"status_note": "[^"]*"', "", fp_src)
     summary["fingerprint"] = hashlib.sha1(fp_src.encode()).hexdigest()[:12]
