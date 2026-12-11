@@ -35,6 +35,7 @@ DEFAULT_CONFIG = {
     "skip_authors": ["dependabot", "renovate"], "skip_title_patterns": [], "ignore_comment_authors": ["github-actions"],
     "local_repo_dirs": [], "claude_timeout_sec": 2400, "codex_timeout_sec": 900, "max_attempts": 2,
     "review_request_teams": None,   # None=チーム宛ても含め全部。リスト（例 [\"skp-rabbit\"]）なら、自分への直接の指名と、そのチーム宛てだけを対象にする。[] は直接の指名のみ
+    "post_inline_reviews": False,   # True なら、差分に載る指摘は行ごとのインラインコメントにして 1 つのレビューで投稿し、自分への依頼を付け直す
     "post_ai_reviews": False,   # 既定は GitHub に投稿しない。投稿するかどうかは人間が決める
 }
 AI_MARK = "pr-review-watch:ai"
@@ -660,23 +661,110 @@ def build_ai_comment(pr, latest, posted_titles):
         body = render(False)
     return body, {f.get("title") or "" for f in fs}
 
-def post_ai_review(token, pr, latest, posted):
-    """AI レビューの結果を PR の通常のコメントとして投稿する（レビューにはしないので、本人へのレビュー依頼は外れない）"""
+def diff_right_lines(token, repo, num):
+    """PR の差分で、新しい側（RIGHT）にコメントを付けられる行の集合を、ファイルごとに返す"""
+    out, page = {}, 1
+    while page <= 10:
+        files = gh_rest(token, "GET", f"/repos/{repo}/pulls/{num}/files?per_page=100&page={page}") or []
+        for f in files:
+            lines, right = set(), 0
+            for ln in (f.get("patch") or "").split("\n"):
+                m = re.match(r"@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@", ln)
+                if m:
+                    right = int(m.group(1))
+                elif ln.startswith("\\"):
+                    continue
+                elif ln.startswith("-"):
+                    continue
+                elif ln.startswith("+") or ln.startswith(" "):
+                    lines.add(right)
+                    right += 1
+            out[f["filename"]] = lines
+        if len(files) < 100:
+            break
+        page += 1
+    return out
+
+def build_ai_review(token, pr, latest, posted_titles):
+    """差分に載る指摘はインラインにし、残りは本文に載せる。(本文, インラインの一覧, 今回載せる指摘のタイトル)。インラインが 0 件なら一覧は空"""
+    out, sha, repo = latest.get("output") or {}, latest["sha"], pr["repository"]["nameWithOwner"]
+    fs = sorted(out.get("findings") or [], key=lambda f: (SEV_ORDER.get(f.get("severity"), 9), 0 if f.get("verdict") == "confirmed" else 1))
+    fs = [f for f in fs if not f.get("already_raised") and (f.get("title") or "") not in posted_titles]
+    if posted_titles and not fs:
+        return None, [], set()
+    valid = diff_right_lines(token, repo, pr["number"]) if sha == pr["headRefOid"] else {}
+    inline, rest = [], []
+    for f in fs:
+        path, line = f.get("file") or "", int(f.get("line") or 0)
+        if path and line and line in valid.get(path, set()):
+            head, main, more = finding_section(f, repo, sha)
+            body = "\n\n".join([head, main] + (["<details><summary>詳しく</summary>\n\n" + "\n\n".join(more) + "\n\n</details>"] if more else []))
+            inline.append({"path": path, "line": line, "side": "RIGHT", "body": body[:60000]})
+        else:
+            rest.append(f)
+    cnt = {s: sum(1 for f in fs if f.get("severity") == s) for s in ("must", "should", "question", "nit")}
+    L = ["🤖 **AI review**（AI による自動レビューです）", ""]
+    if (out.get("summary") or "").strip() and not posted_titles:
+        L += [out["summary"].strip(), ""]
+    if fs:
+        L.append(("コミット %s での追加の" % sha[:7] if posted_titles else "") + "指摘 %d 件（Must %d / Should %d / 質問 %d / Nit %d）"
+                 % (len(fs), cnt["must"], cnt["should"], cnt["question"], cnt["nit"]))
+        if inline:
+            L.append("うち %d 件はコードの該当行にコメントしています。" % len(inline))
+    else:
+        L.append("気になる点は見つかりませんでした。")
+    parts = list(L)
+    for f in rest:
+        head, main, more = finding_section(f, repo, sha)
+        parts += ["", "---", "", head, "", main]
+        if more:
+            parts += ["", "<details><summary>詳しく</summary>", "", "\n\n".join(more), "", "</details>"]
+    parts += ["", f"<!-- {AI_MARK} sha={sha[:12]} -->"]
+    return "\n".join(parts)[:60000], inline, {f.get("title") or "" for f in fs}
+
+def post_ai_review(token, pr, latest, posted, cfg=None, login=None):
+    """AI レビューの結果を PR に投稿する。既定は通常のコメント（レビューにはしないので、本人へのレビュー依頼は外れない）。
+    post_inline_reviews のときは、差分に載る指摘を行ごとのコメントにした 1 つのレビュー（COMMENT）にし、外れた依頼を自分に付け直す"""
     key, sha = rkey(pr), latest["sha"]
     rec = dict(posted.get(key) or {})
     if rec.get("sha") == sha:
         return rec
     titles = set(rec.get("titles") or [])
-    body, new_titles = build_ai_comment(pr, latest, titles)
+    repo, num = pr["repository"]["nameWithOwner"], pr["number"]
+    inline_mode = bool((cfg or {}).get("post_inline_reviews")) and login and author_of(pr).lower() != login.lower()
+    inline, body, new_titles = [], None, set()
+    if inline_mode:
+        try:
+            body, inline, new_titles = build_ai_review(token, pr, latest, titles)
+        except Exception:
+            inline_mode, body = False, None
+    if not inline:
+        body, new_titles = build_ai_comment(pr, latest, titles)
     if body is not None:
-        disc = discussion(token, owner_of(pr), pr["repository"]["name"], pr["number"])
+        disc = discussion(token, owner_of(pr), pr["repository"]["name"], num)
         mark = f"{AI_MARK} sha={sha[:12]}"
         done = [c for c in disc["comments"]["nodes"] + disc["reviews"]["nodes"] if mark in (c.get("body") or "")]
         if done:  # 前回、投稿はできたが記録できなかった
             rec["comment_url"] = done[-1].get("url") or ""
         else:
-            res = gh_rest(token, "POST", f'/repos/{pr["repository"]["nameWithOwner"]}/issues/{pr["number"]}/comments', {"body": body})
-            rec["comment_url"] = (res or {}).get("html_url") or ""
+            res = None
+            if inline:
+                try:
+                    res = gh_rest(token, "POST", f"/repos/{repo}/pulls/{num}/reviews",
+                                  {"commit_id": sha, "event": "COMMENT", "body": body, "comments": inline})
+                except RuntimeError:   # 行の位置が通らない等。通常のコメントにまとめて投稿し直す
+                    body, new_titles = build_ai_comment(pr, latest, titles)
+                    res = None
+                    inline = []
+                if res is not None:
+                    rec["comment_url"] = (res or {}).get("html_url") or ""
+                    try:   # レビューを出すと自分への依頼が外れるので、付け直す
+                        gh_rest(token, "POST", f"/repos/{repo}/pulls/{num}/requested_reviewers", {"reviewers": [login]})
+                    except RuntimeError:
+                        pass
+            if res is None:
+                res = gh_rest(token, "POST", f"/repos/{repo}/issues/{num}/comments", {"body": body})
+                rec["comment_url"] = (res or {}).get("html_url") or ""
         rec["posted_at"] = now_iso()
         titles |= new_titles
     rec.update(sha=sha, titles=sorted(titles))
@@ -800,7 +888,7 @@ def cmd_watch(args):
         if not reason and latest and latest.get("sha") == pr["headRefOid"]:
             if do_post:
                 try:
-                    post_ai_review(token, pr, latest, posted)
+                    post_ai_review(token, pr, latest, posted, cfg, login)
                 except Exception as ex:
                     errors.append(f'{rkey(pr)} の AI レビュー投稿: {cut(str(ex), 200)}')
             rec = posted.get(rkey(pr)) or {}
