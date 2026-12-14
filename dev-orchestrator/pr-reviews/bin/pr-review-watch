@@ -699,6 +699,39 @@ def gh_rest(token, method, path, body=None):
     except urllib.error.HTTPError as ex:
         raise RuntimeError(f"GitHub {method} {path}: HTTP {ex.code} {ex.read().decode(errors='replace')[:400]}")
 
+QUESTION_PAT = re.compile(r"(でしょうか|ますか|ですか|ませんか)[？?。.\s、]|？|(?<![A-Za-z0-9_])\?")
+
+def is_actionable(f):
+    """人の判断を介さず、そのまま直せる指摘か。質問（意図の確認）と、質問の形で書かれた指摘は出さない。コード片（`…`）の中の ? は数えない"""
+    if f.get("severity") == "question":
+        return False
+    text = re.sub(r"`[^`]*`", "", f.get("comment_draft") or "")
+    return not QUESTION_PAT.search(text)
+
+def actionable_findings(out):
+    return [f for f in (out.get("findings") or []) if is_actionable(f)]
+
+def self_requested(token, repo, num, login):
+    p = gh_rest(token, "GET", f"/repos/{repo}/pulls/{num}")
+    return any((r.get("login") or "").lower() == login.lower() for r in p.get("requested_reviewers") or [])
+
+def rerequest_self(token, repo, num, login):
+    """自分へのレビュー依頼を付け直す。GitHub はレビューの投稿のあとで依頼を外すことがあるので、少し待って確かめ、無ければもう一度付ける。
+    成功なら空文字、失敗なら理由を返す"""
+    err = ""
+    for _ in range(2):
+        try:
+            gh_rest(token, "POST", f"/repos/{repo}/pulls/{num}/requested_reviewers", {"reviewers": [login]})
+        except RuntimeError as ex:
+            err = cut(str(ex), 200)
+        time.sleep(4)
+        try:
+            if self_requested(token, repo, num, login):
+                return ""
+        except RuntimeError as ex:
+            err = cut(str(ex), 200)
+    return err or "付け直したが、依頼に反映されていない"
+
 def finding_section(f, repo, sha):
     head = f'**{SEV_LABEL.get(f.get("severity"), f.get("severity"))}**'
     path, line = f.get("file") or "", int(f.get("line") or 0)
@@ -716,7 +749,7 @@ def finding_section(f, repo, sha):
 def build_ai_comment(pr, latest, posted_titles):
     """PR に付ける通常のコメントの本文と、今回載せる指摘のタイトルを返す。新しく載せるものが無ければ (None, set())"""
     out, sha, repo = latest.get("output") or {}, latest["sha"], pr["repository"]["nameWithOwner"]
-    fs = sorted(out.get("findings") or [], key=lambda f: (SEV_ORDER.get(f.get("severity"), 9), 0 if f.get("verdict") == "confirmed" else 1))
+    fs = sorted(actionable_findings(out), key=lambda f: (SEV_ORDER.get(f.get("severity"), 9), 0 if f.get("verdict") == "confirmed" else 1))
     fs = [f for f in fs if not f.get("already_raised") and (f.get("title") or "") not in posted_titles]
     if posted_titles and not fs:
         return None, set()
@@ -725,8 +758,8 @@ def build_ai_comment(pr, latest, posted_titles):
     if (out.get("summary") or "").strip() and not posted_titles:
         L += [out["summary"].strip(), ""]
     if fs:
-        L.append(("コミット %s での追加の" % sha[:7] if posted_titles else "") + "指摘 %d 件（Must %d / Should %d / 質問 %d / Nit %d）"
-                 % (len(fs), cnt["must"], cnt["should"], cnt["question"], cnt["nit"]))
+        L.append(("コミット %s での追加の" % sha[:7] if posted_titles else "") + "指摘 %d 件（Must %d / Should %d / Nit %d）"
+                 % (len(fs), cnt["must"], cnt["should"], cnt["nit"]))
     else:
         L.append("気になる点は見つかりませんでした。")
     secs = [finding_section(f, repo, sha) for f in fs]
@@ -770,7 +803,7 @@ def diff_right_lines(token, repo, num):
 def build_ai_review(token, pr, latest, posted_titles):
     """差分に載る指摘はインラインにし、残りは本文に載せる。(本文, インラインの一覧, 今回載せる指摘のタイトル)。インラインが 0 件なら一覧は空"""
     out, sha, repo = latest.get("output") or {}, latest["sha"], pr["repository"]["nameWithOwner"]
-    fs = sorted(out.get("findings") or [], key=lambda f: (SEV_ORDER.get(f.get("severity"), 9), 0 if f.get("verdict") == "confirmed" else 1))
+    fs = sorted(actionable_findings(out), key=lambda f: (SEV_ORDER.get(f.get("severity"), 9), 0 if f.get("verdict") == "confirmed" else 1))
     fs = [f for f in fs if not f.get("already_raised") and (f.get("title") or "") not in posted_titles]
     if posted_titles and not fs:
         return None, [], set()
@@ -789,8 +822,8 @@ def build_ai_review(token, pr, latest, posted_titles):
     if (out.get("summary") or "").strip() and not posted_titles:
         L += [out["summary"].strip(), ""]
     if fs:
-        L.append(("コミット %s での追加の" % sha[:7] if posted_titles else "") + "指摘 %d 件（Must %d / Should %d / 質問 %d / Nit %d）"
-                 % (len(fs), cnt["must"], cnt["should"], cnt["question"], cnt["nit"]))
+        L.append(("コミット %s での追加の" % sha[:7] if posted_titles else "") + "指摘 %d 件（Must %d / Should %d / Nit %d）"
+                 % (len(fs), cnt["must"], cnt["should"], cnt["nit"]))
         if inline:
             L.append("うち %d 件はコードの該当行にコメントしています。" % len(inline))
     else:
@@ -840,10 +873,8 @@ def post_ai_review(token, pr, latest, posted, cfg=None, login=None):
                     inline = []
                 if res is not None:
                     rec["comment_url"] = (res or {}).get("html_url") or ""
-                    try:   # レビューを出すと自分への依頼が外れるので、付け直す
-                        gh_rest(token, "POST", f"/repos/{repo}/pulls/{num}/requested_reviewers", {"reviewers": [login]})
-                    except RuntimeError:
-                        pass
+                    # レビューを出すと自分への依頼が外れる（外れるのが少し遅れることもある）ので、付け直して確かめる
+                    rec["rerequest"] = rerequest_self(token, repo, num, login) or "ok"
             if res is None:
                 res = gh_rest(token, "POST", f"/repos/{repo}/issues/{num}/comments", {"body": body})
                 rec["comment_url"] = (res or {}).get("html_url") or ""
@@ -869,7 +900,7 @@ def attach_req_result(e, latest, pr):
     if not latest:
         return
     out, sha = latest.get("output") or {}, latest.get("sha") or ""
-    fs = sorted(out.get("findings") or [], key=lambda f: (SEV_ORDER.get(f.get("severity"), 9), 0 if f.get("verdict") == "confirmed" else 1))
+    fs = sorted(actionable_findings(out), key=lambda f: (SEV_ORDER.get(f.get("severity"), 9), 0 if f.get("verdict") == "confirmed" else 1))
     e.update({
         "reviewed_sha": sha[:7], "stale": sha != pr["headRefOid"], "reviewed_at": latest.get("finished_at"),
         "summary": cut(out.get("summary"), 400), "recommendation": out.get("recommendation") or "",
@@ -974,6 +1005,22 @@ def cmd_watch(args):
                 except Exception as ex:
                     errors.append(f'{rkey(pr)} の AI レビュー投稿: {cut(str(ex), 200)}')
             rec = posted.get(rkey(pr)) or {}
+            if rec.get("rerequest") not in (None, "ok"):
+                errors.append(f'{rkey(pr)} の自分への再依頼: {rec["rerequest"]}')
+            if (do_post and cfg.get("post_inline_reviews") and e["needs_my_review"] and rec.get("sha") == pr["headRefOid"]
+                    and author_of(pr).lower() != login.lower() and rec.get("self_checked_sha") != pr["headRefOid"]):
+                mine_direct = any(((n.get("requestedReviewer") or {}).get("login") or "").lower() == login.lower()
+                                  for n in (pr.get("reviewRequests") or {}).get("nodes") or [])
+                if not mine_direct:
+                    try:
+                        why = rerequest_self(token, pr["repository"]["nameWithOwner"], pr["number"], login)
+                    except Exception as ex:
+                        why = cut(str(ex), 200)
+                    rec["self_checked_sha"] = pr["headRefOid"]
+                    rec["rerequest"] = why or "ok"
+                    posted[rkey(pr)] = rec
+                    if why:
+                        errors.append(f'{rkey(pr)} の自分への再依頼: {why}')
             if rec.get("comment_url") or rec.get("review_url"):
                 e["ai_review_url"] = rec.get("comment_url") or rec.get("review_url")
         req_entries.append(e)

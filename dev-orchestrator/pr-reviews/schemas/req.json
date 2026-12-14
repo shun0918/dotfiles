@@ -4,7 +4,7 @@
  "recommendation_reason":{"type":"string"},
  "perspectives_run":{"type":"array","items":{"type":"string"}},
  "findings":{"type":"array","items":{"type":"object","properties":{
-   "severity":{"type":"string","enum":["must","should","nit","question"]},
+   "severity":{"type":"string","enum":["must","should","nit"]},
    "perspective":{"type":"string"},
    "file":{"type":"string"},
    "line":{"type":"integer"},
