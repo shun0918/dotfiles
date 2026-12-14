@@ -23,7 +23,7 @@
 4. タスクDB（前提情報にあれば）: 本人のタスクで ステータスが TODO / In progress / In review のもの。期限超過・今日期限・2営業日以内に期限・In review を優先。Slack の 👀 から起票されたタスク（移行元が Slack リンク）と手順3の要返信が同じ件なら1件にまとめる
 5. 収集済みデータの agents と PR レビューから項目を作る
    - agents: blocked / idle / done のエージェントは「私がやること」にも項目を作る（blocked は止まっているので早めに）。tail（ターミナル末尾）から、何を待っているかを1文で書く。タスクDBのタスクと同じ作業なら、そのタスク名を添える
-   - PR レビュー: requests（収集側で「自分のレビューが要るもの」だけに絞ってある。status が "skipped" のものは除く）→「PR #番号 をレビュー」。作者、Must / Should の件数、AI の推奨（approve →「approve でよさそう」、comment →「コメントあり」、request_changes →「修正をお願いしたい」）を添え、status が running / queued なら「AI レビュー中」と書く（AI レビューの結果が GitHub に出ていれば ai_review_url をリンクする）。my_prs →「自分の PR #番号 の指摘に対応」（直す X 件・返信 Y 件）。approved →「PR #番号 をマージ」（stacked が true なら「スタックの途中。base のマージ待ち」と書き、急がせない）
+   - PR レビュー: requests（収集側で「自分のレビューが要るもの」だけに絞ってある。status が "skipped" のものは除く）→「PR #番号 をレビュー」。作者、Must / Should の件数、AI の推奨（approve →「approve でよさそう」、comment →「コメントあり」、request_changes →「修正をお願いしたい」）を添え、status が running / queued なら「AI レビュー中」と書く（AI レビューの結果が GitHub に出ていれば ai_review_url をリンクする）。my_prs →「自分の PR #番号 の指摘に対応」（直す X 件・返信 Y 件）。my_pr_states（自分が作った draft でない PR の状態。state ごとに: conflict →「PR #番号 の競合を解消」／ci_failed →「PR #番号 の CI 失敗を直す」（failed_checks を添える）／changes_requested →「PR #番号 の修正依頼に対応」／reapproval_needed →「PR #番号 の再承認をお願いする」（承認が古い commit のもの。approvers_old を添える）／ready_to_merge →「PR #番号 をマージ」／approved_blocked →「PR #番号 は承認済みだがマージできない」（note を添える）／review_waiting → idle_days が3日以上のものだけ「PR #番号 のレビューを待っている（N 日）」とし、note に「レビュー依頼が未設定」とあれば「レビュー依頼を出す」にする。idle_days が3日未満のものは載せない。stacked が true の PR は「スタックの途中。base のマージ待ち」と書き、急がせない。draft・CI 実行中・マージ可否の確認中は載せない。my_pr_stale が1以上なら「要確認」に「長く動いていない自分の PR が N 件」と1行だけ書く。同じ PR が my_prs の指摘対応にもあるときは1件にまとめる）
 5b. 完了の判定（終わったものを「やること」に残さない。判定は必ず元の状態を確認して行う）
    - PR レビュー: 収集済みデータの done_recent をそのまま「完了」にする（理由と時刻つき。承認・コメントで自分がレビュー済み、マージ、クローズのいずれか）
    - 前回の「私がやること」にあって今回の候補に無い項目: 元を確認し、終わっていれば「完了」にする。Slack は、本人が返信・リアクションしたか（理由「返信済み」「リアクション済み」）。Notion のタスクは、ステータスが TODO / In progress / In review 以外に変わったか（理由「ステータスが ○○ に変わった」）。エージェントは、動き出したか、無くなったか。会議準備は、会議が終わったか。確認できない、または終わっていると分からないものは、完了にも書かず、載せない
@@ -36,8 +36,8 @@
    2) 期限超過・今日期限のタスク、今日中の返答を求められている Slack
    3) blocked のエージェント
    4) レビュー依頼（Must があるもの・作成から日が経っているものを先に）
-   5) 要返信の Slack（古い順）と、自分の PR への指摘
-   6) idle / done のエージェント（次の指示待ち）と、approve 済み PR のマージ
+   5) 要返信の Slack（古い順）と、自分の PR への指摘・競合・CI 失敗・修正依頼・再承認依頼
+   6) idle / done のエージェント（次の指示待ち）と、マージ可（ready_to_merge）の自分の PR のマージ
    7) In review のタスク、2営業日以内に期限のタスク、今日の後半の会議準備
    8) In progress のタスク → TODO のタスク（合わせて3件まで）
    直後に会議が迫っているときは、その前に終わる短いもの（目安5〜10分）を上に寄せてよい

@@ -35,6 +35,7 @@ DEFAULT_CONFIG = {
     "skip_authors": ["dependabot", "renovate"], "skip_title_patterns": [], "ignore_comment_authors": ["github-actions"],
     "local_repo_dirs": [], "claude_timeout_sec": 2400, "codex_timeout_sec": 900, "max_attempts": 2,
     "review_request_teams": None,   # None=チーム宛ても含め全部。リスト（例 [\"skp-rabbit\"]）なら、自分への直接の指名と、そのチーム宛てだけを対象にする。[] は直接の指名のみ
+    "approval_check_name": "",
     "post_inline_reviews": False,   # True なら、差分に載る指摘は行ごとのインラインコメントにして 1 つのレビューで投稿し、自分への依頼を付け直す
     "post_ai_reviews": False,   # 既定は GitHub に投稿しない。投稿するかどうかは人間が決める
 }
@@ -121,13 +122,18 @@ PR_FIELDS = """
   repository { nameWithOwner name owner { login } }
   author { login }
   commits(last: 1) { nodes { commit { committedDate statusCheckRollup { state } } } }
-  latestReviews(first: 20) { nodes { author { login } state submittedAt body } }
+  latestReviews(first: 20) { nodes { author { login } state submittedAt body commit { oid } } }
   reviewRequests(first: 30) { nodes { requestedReviewer { __typename ... on User { login } ... on Team { slug } } } }
+"""
+MINE_EXTRA = """
+  mergeStateStatus
+  commits(last: 1) { nodes { commit { statusCheckRollup { contexts(first: 100) { nodes {
+    __typename ... on CheckRun { name status conclusion } ... on StatusContext { context state } } } } } } }
 """
 SEARCH_Q = ("query($q1: String!, $q2: String!, $q3: String!) {"
             " req: search(query: $q1, type: ISSUE, first: 50) { nodes { ... on PullRequest { %s } } }"
             " mine: search(query: $q2, type: ISSUE, first: 60) { nodes { ... on PullRequest { %s } } }"
-            " rev: search(query: $q3, type: ISSUE, first: 50) { nodes { ... on PullRequest { %s } } } }") % (PR_FIELDS, PR_FIELDS, PR_FIELDS)
+            " rev: search(query: $q3, type: ISSUE, first: 50) { nodes { ... on PullRequest { %s } } } }") % (PR_FIELDS, PR_FIELDS + MINE_EXTRA, PR_FIELDS)
 ONE_PR_Q = "query($owner: String!, $name: String!, $num: Int!) { repository(owner: $owner, name: $name) { pullRequest(number: $num) { %s } } }" % PR_FIELDS
 DISCUSSION_Q = """query($owner: String!, $name: String!, $num: Int!) { repository(owner: $owner, name: $name) { pullRequest(number: $num) {
   body
@@ -199,7 +205,7 @@ def needs_my_review(my, last_commit):
 
 DONE_Q = ("query($owner: String!, $name: String!, $num: Int!) { repository(owner: $owner, name: $name) { pullRequest(number: $num) {"
           " state merged mergedAt closedAt commits(last: 1) { nodes { commit { committedDate } } }"
-          " latestReviews(first: 20) { nodes { author { login } state submittedAt body } } } } }")
+          " latestReviews(first: 20) { nodes { author { login } state submittedAt body commit { oid } } } } } }")
 DONE_KEEP_SEC = 36 * 3600   # 「完了」として残す時間
 
 def dropped_reason(token, login, p):
@@ -253,6 +259,82 @@ def is_approved(pr):
         vals = [v[0] for v in review_states(pr).values()]
         return "APPROVED" in vals and "CHANGES_REQUESTED" not in vals
     return False
+
+# ---------- 自分の PR の状態（CI・競合・承認・マージ可否） ----------
+# 承認待ちを表す必須チェックの名前は、設定の approval_check_name で指定する（最新の commit への人の承認がないと失敗するチェック。無ければ空）
+
+def check_results(pr):
+    """head commit のチェックの結果 {名前: ok|fail|pending}"""
+    out = {}
+    try:
+        nodes = pr["commits"]["nodes"][0]["commit"]["statusCheckRollup"]["contexts"]["nodes"]
+    except Exception:
+        return out
+    for n in nodes or []:
+        if n.get("__typename") == "CheckRun":
+            name, st, con = n.get("name"), n.get("status"), n.get("conclusion")
+            v = "pending" if st != "COMPLETED" else ("ok" if con in ("SUCCESS", "NEUTRAL", "SKIPPED") else "fail")
+        else:
+            name, stt = n.get("context"), n.get("state")
+            v = "ok" if stt == "SUCCESS" else ("pending" if stt in ("PENDING", "EXPECTED") else "fail")
+        if name:
+            out[name] = v
+    return out
+
+def my_pr_state(pr, login, cfg=None):
+    """自分が作った PR が今どの状態か。state は次のどれか:
+    draft / conflict / ci_failed / changes_requested / reapproval_needed / ready_to_merge / approved_blocked / ci_running / review_waiting"""
+    head = pr["headRefOid"]
+    cr = check_results(pr)
+    gate = (cfg or {}).get("approval_check_name") or ""
+    ai = cr.get(gate) if gate else None
+    failed = sorted(n for n, v in cr.items() if v == "fail" and n != gate)
+    running = any(v == "pending" for n, v in cr.items() if n != gate)
+    revs = []
+    for r in pr["latestReviews"]["nodes"]:
+        a = author_of(r)
+        if a.lower().startswith("copilot") or AI_MARK in (r.get("body") or "") or a.lower() == login.lower():
+            continue
+        revs.append((a, r["state"], (r.get("commit") or {}).get("oid") or ""))
+    on_head = sorted(a for a, st, o in revs if st == "APPROVED" and o == head)
+    on_old = sorted(a for a, st, o in revs if st == "APPROVED" and o != head)
+    changes = sorted(a for a, st, o in revs if st == "CHANGES_REQUESTED")
+    msst = pr.get("mergeStateStatus") or ""
+    note = ""
+    if pr["isDraft"]:
+        state = "draft"
+    elif pr.get("mergeable") == "CONFLICTING" or msst == "DIRTY":
+        state, note = "conflict", "master（base）と競合している"
+    elif failed:
+        state, note = "ci_failed", "失敗: " + ", ".join(failed[:5])
+    elif changes:
+        state, note = "changes_requested", "修正依頼: " + ", ".join(changes)
+    elif on_old and not on_head:
+        state, note = "reapproval_needed", "承認が古い commit のもの（" + ", ".join(on_old) + "）。最新の commit への承認が要る"
+    elif on_head and not running and ai != "fail" and msst == "CLEAN":
+        state = "ready_to_merge"
+    elif on_head and not running and msst in ("UNKNOWN", ""):
+        state = "checking"   # GitHub がマージ可否をまだ計算していない。次の回で確定する
+    elif on_head and not running:
+        state, note = "approved_blocked", f"承認済みだがマージできない（mergeStateStatus={msst or '不明'}, {gate or '承認チェック'}={ai or '-'}）"
+    elif running:
+        state = "ci_running"
+    else:
+        state = "review_waiting"
+        if ai == "fail":
+            note = f"{gate} は最新の commit への人の承認待ち"
+    reqs = []
+    for n in (pr.get("reviewRequests") or {}).get("nodes") or []:
+        rr = n.get("requestedReviewer") or {}
+        reqs.append(rr.get("login") or rr.get("slug") or "")
+    if state == "review_waiting" and not any(reqs) and not revs:
+        note = (note + "／" if note else "") + "レビュー依頼が未設定"
+    return {"repo": pr["repository"]["nameWithOwner"], "number": pr["number"], "title": cut(pr["title"], 100), "url": pr["url"],
+            "state": state, "note": note, "base": pr["baseRefName"], "stacked": pr["baseRefName"] not in MAIN_BRANCHES,
+            "failed_checks": failed[:5], "ai_review": ai or "", "approvers": on_head, "approvers_old": on_old,
+            "requested": [x for x in reqs if x], "last_commit_at": last_commit_at(pr), "created_at": pr["createdAt"]}
+
+MY_PR_ATTENTION = ("conflict", "ci_failed", "changes_requested", "reapproval_needed", "ready_to_merge", "approved_blocked")
 
 # ---------- 自分の PR に付いた未対応の指摘 ----------
 def pending_comments(cfg, login, disc, include_resolved=False):
@@ -867,7 +949,7 @@ def cmd_watch(args):
     # AI レビューを投稿すると GitHub 上の依頼が外れることがあるので、投稿済みで本人がまだレビューしていない PR も残す
     seen = {rkey(p) for p in req} | {rkey(p) for p in not_mine}
     req = req + [p for p in rev if rkey(p) in posted and rkey(p) not in seen]
-    to_launch, req_entries, mine_entries, approved = [], [], [], []
+    to_launch, req_entries, mine_entries, approved, my_states = [], [], [], [], []
     for pr in sorted(req, key=lambda p: p["createdAt"]):
         my = review_states(pr).get(login)
         if my and my[1] >= last_commit_at(pr):
@@ -896,12 +978,17 @@ def cmd_watch(args):
                 e["ai_review_url"] = rec.get("comment_url") or rec.get("review_url")
         req_entries.append(e)
     for pr in sorted(mine, key=lambda p: p["updatedAt"], reverse=True):
+        try:
+            my_states.append(my_pr_state(pr, login, cfg))
+        except Exception as ex:
+            errors.append(f'{rkey(pr)} の状態判定: {cut(str(ex), 200)}')
         if is_approved(pr):
             st = review_states(pr)
             a = base_entry(pr)
             a.update({"approvers": sorted(k for k, v in st.items() if v[0] == "APPROVED"),
                       "approved_at": max([v[1] for v in st.values() if v[0] == "APPROVED"] or [""]),
                       "mergeable": pr.get("mergeable") or "", "stacked": pr["baseRefName"] not in MAIN_BRANCHES})
+            a["on_head"] = bool(my_states and my_states[-1]["number"] == pr["number"] and my_states[-1]["approvers"])
             approved.append(a)
         if owner_of(pr).lower() not in orgs:
             continue
@@ -935,10 +1022,12 @@ def cmd_watch(args):
                "counts": {"requests": len(req_entries), "requests_must": sum((e.get("counts") or {}).get("must", 0) for e in req_entries if not e.get("stale")),
                           "my_prs_with_comments": len(mine_entries),
                           "my_comments_valid": sum((e.get("counts") or {}).get("valid", 0) + (e.get("counts") or {}).get("partial", 0) for e in mine_entries),
-                          "approved": len(approved), "running": len(running_jobs())},
-               "requests": req_entries, "my_prs": mine_entries, "approved": approved, "errors": errors,
+                          "approved": len(approved), "running": len(running_jobs()),
+                          "my_pr_attention": sum(1 for m in my_states if m["state"] in MY_PR_ATTENTION),
+                          "my_pr_drafts": sum(1 for m in my_states if m["state"] == "draft")},
+               "requests": req_entries, "my_prs": mine_entries, "approved": approved, "my_pr_states": my_states, "errors": errors,
                "not_my_team_requests": [f'{p["repository"]["nameWithOwner"]}#{p["number"]}' for p in not_mine]}
-    fp_src = json.dumps({k: summary[k] for k in ("requests", "my_prs", "approved", "errors")}, ensure_ascii=False, sort_keys=True)
+    fp_src = json.dumps({k: summary[k] for k in ("requests", "my_prs", "approved", "my_pr_states", "errors")}, ensure_ascii=False, sort_keys=True)
     fp_src = re.sub(r'"status_note": "[^"]*"', "", fp_src)
     summary["fingerprint"] = hashlib.sha1(fp_src.encode()).hexdigest()[:12]
     wjson(BASE / "state" / "summary.json", summary)
@@ -995,9 +1084,24 @@ def write_inbox(s):
     L.append(f'\n## approve 済みの自分の PR（{len(s["approved"])} 件）')
     for a in s["approved"]:
         L.append(f'- {a["repo"]}#{a["number"]} {a["title"]} — {", ".join(a["approvers"])} / CI {a["ci"] or "-"} / base {a["base"]}\n  {a["url"]}')
+    STATE_JA = {"conflict": "競合", "ci_failed": "CI 失敗", "changes_requested": "修正依頼", "reapproval_needed": "再承認待ち",
+                "ready_to_merge": "マージ可", "approved_blocked": "承認済みだがマージできない", "ci_running": "CI 実行中",
+                "review_waiting": "レビュー待ち", "draft": "draft", "checking": "マージ可否を確認中"}
+    ms = [m for m in s.get("my_pr_states") or [] if m["state"] != "draft"]
+    L.append(f'\n## 自分の PR の状態（draft を除く {len(ms)} 件）')
+    for m in ms:
+        L.append(f'- {m["repo"]}#{m["number"]} {m["title"]} — {STATE_JA.get(m["state"], m["state"])}{(" / " + m["note"]) if m["note"] else ""}\n  {m["url"]}')
     if s["errors"]:
         L.append("\n## エラー\n" + "\n".join("- " + x for x in s["errors"]))
     (BASE / "INBOX.md").write_text("\n".join(L) + "\n")
+
+STALE_PR_DAYS = 30   # これより長く動いていない自分の PR は、今日やることに出さない（受信箱には残る）
+
+def _days_since(iso):
+    try:
+        return max(0, int((datetime.now(timezone.utc) - datetime.fromisoformat(iso.replace("Z", "+00:00"))).total_seconds() // 86400))
+    except Exception:
+        return None
 
 def cmd_brief():
     s = rjson(BASE / "state" / "summary.json")
@@ -1015,8 +1119,12 @@ def cmd_brief():
            "my_prs": [{"repo": e["repo"], "number": e["number"], "title": cut(e["title"], 60), "url": e["url"],
                        "pending": len(e.get("comments", [])), "to_fix": (e.get("counts") or {}).get("valid", 0) + (e.get("counts") or {}).get("partial", 0),
                        "to_reply": sum((e.get("counts") or {}).get(k, 0) for k in ("invalid", "preference", "already_fixed", "unclear"))} for e in s["my_prs"]],
-           "approved": [{"repo": a["repo"], "number": a["number"], "title": cut(a["title"], 60), "url": a["url"], "approvers": a["approvers"],
-                         "ci": a["ci"], "mergeable": a["mergeable"], "base": a["base"], "stacked": a["stacked"]} for a in s["approved"]]}
+           "my_pr_states": [dict({k: m[k] for k in ("repo", "number", "title", "url", "state", "note", "stacked", "failed_checks", "approvers", "approvers_old", "requested")},
+                                 idle_days=_days_since(m.get("last_commit_at")))
+                           for m in s.get("my_pr_states", [])
+                           if m["state"] not in ("draft", "ci_running", "checking") and (_days_since(m.get("last_commit_at")) or 0) <= STALE_PR_DAYS],
+           "my_pr_stale": sum(1 for m in s.get("my_pr_states", []) if m["state"] != "draft" and (_days_since(m.get("last_commit_at")) or 0) > STALE_PR_DAYS),
+           "my_pr_drafts": sum(1 for m in s.get("my_pr_states", []) if m["state"] == "draft")}
     print(json.dumps(out, ensure_ascii=False, separators=(",", ":")))
 
 def cmd_status():
