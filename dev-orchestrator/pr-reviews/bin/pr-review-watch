@@ -979,7 +979,8 @@ def cmd_watch(args):
         req_entries.append(e)
     for pr in sorted(mine, key=lambda p: p["updatedAt"], reverse=True):
         try:
-            my_states.append(my_pr_state(pr, login, cfg))
+            if owner_of(pr).lower() in orgs:   # review_orgs 以外（個人のリポジトリなど）の自分の PR は状態を出さない
+                my_states.append(my_pr_state(pr, login, cfg))
         except Exception as ex:
             errors.append(f'{rkey(pr)} の状態判定: {cut(str(ex), 200)}')
         if is_approved(pr):
@@ -988,7 +989,7 @@ def cmd_watch(args):
             a.update({"approvers": sorted(k for k, v in st.items() if v[0] == "APPROVED"),
                       "approved_at": max([v[1] for v in st.values() if v[0] == "APPROVED"] or [""]),
                       "mergeable": pr.get("mergeable") or "", "stacked": pr["baseRefName"] not in MAIN_BRANCHES})
-            a["on_head"] = bool(my_states and my_states[-1]["number"] == pr["number"] and my_states[-1]["approvers"])
+            a["on_head"] = bool(my_states and my_states[-1]["number"] == pr["number"] and my_states[-1]["repo"] == pr["repository"]["nameWithOwner"] and my_states[-1]["approvers"])
             approved.append(a)
         if owner_of(pr).lower() not in orgs:
             continue
