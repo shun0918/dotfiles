@@ -32,7 +32,7 @@ DENIED_TOOLS = ["Edit", "Write", "NotebookEdit", "WebFetch", "WebSearch", "Bash(
                 "Bash(git commit:*)", "Bash(git checkout:*)", "Bash(git reset:*)", "Bash(curl:*)", "Bash(wget:*)", "Bash(coder:*)"]
 DEFAULT_CONFIG = {
     "review_orgs": [], "max_parallel": 2, "model": "opus", "use_codex": True, "large_pr_lines": 3000,
-    "skip_authors": ["dependabot", "renovate"], "skip_title_patterns": [], "ignore_comment_authors": ["github-actions"],
+    "skip_authors": ["dependabot", "renovate"], "skip_title_patterns": [], "skip_repos": [], "ignore_comment_authors": ["github-actions"],
     "local_repo_dirs": [], "claude_timeout_sec": 2400, "codex_timeout_sec": 900, "max_attempts": 2,
     "review_request_teams": None,   # None=チーム宛ても含め全部。リスト（例 [\"skp-rabbit\"]）なら、自分への直接の指名と、そのチーム宛てだけを対象にする。[] は直接の指名のみ
     "approval_check_name": "",
@@ -950,6 +950,9 @@ def skip_reason(cfg, pr, orgs):
         return "AI レビューの対象外の org（config.json の review_orgs）"
     if pr["isDraft"]:
         return "draft"
+    full = f'{owner_of(pr)}/{pr["repository"]["name"]}'.lower()
+    if full in {r.lower() for r in cfg.get("skip_repos", [])}:
+        return "AI レビューの対象外のリポジトリ（config.json の skip_repos）"
     if author_of(pr).lower() in {a.lower() for a in cfg["skip_authors"]}:
         return "bot の PR"
     if any(re.search(p, pr["title"]) for p in cfg.get("skip_title_patterns", [])):
