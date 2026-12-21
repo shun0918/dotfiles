@@ -67,6 +67,8 @@ automatically.
 - Linux
   - Installs `nvim`, `fzf`, `rg`, `lazygit`, `herdr`, `ghq` from GitHub Releases into `~/.local` (no Homebrew)
   - Installs `codex` with npm into `~/.local` (skipped if npm is not found)
+  - Installs `playwright-cli` with npm into `~/.local` and downloads Chromium (about 700 MB) into `~/.cache/ms-playwright` (skipped if npm is not found)
+  - Links `.config/playwright/cli.config.json` to `~/.playwright/` so that `playwright-cli` uses Chromium
   - Installs the gh extension `gh-stack` (skipped if gh is not found)
   - Installs the Claude Code plugin `pstack` (skipped if claude is not found)
   - Sets `ghq.root` to `~` if not set

@@ -4,6 +4,10 @@
 # Ubuntu's default ~/.bashrc sources ~/.bash_aliases
 link .config/shell/aliases.sh .bash_aliases
 
+# playwright-cli opens Google Chrome by default, which has no Linux arm64 build. Use Chromium instead
+mkdir -p "$HOME/.playwright"
+link .config/playwright/cli.config.json .playwright/cli.config.json
+
 if [ "$LINKS_ONLY" = true ]; then
     echo "Config links updated. Open a new shell to load the settings."
     return 0
@@ -84,6 +88,21 @@ elif command -v npm > /dev/null; then
     echo "Installed: codex"
 else
     echo "Skipped: codex (npm not found)"
+fi
+
+# Install playwright-cli with the environment's npm (used by the playwright-cli and record-demo skills)
+if [ -x "$BIN_DIR/playwright-cli" ]; then
+    echo "Already installed: playwright-cli"
+elif command -v npm > /dev/null; then
+    npm install -g --prefix "$HOME/.local" @playwright/cli
+    echo "Installed: playwright-cli"
+else
+    echo "Skipped: playwright-cli (npm not found)"
+fi
+
+# Download the Chromium build that matches playwright-cli (skipped if already downloaded)
+if [ -x "$BIN_DIR/playwright-cli" ]; then
+    "$BIN_DIR/playwright-cli" install-browser chromium || echo "Failed to download Chromium for playwright-cli" >&2
 fi
 
 # Install gh-stack with the environment's gh (gh skips it if already installed)
